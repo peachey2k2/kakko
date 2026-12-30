@@ -8,7 +8,12 @@ use std::process::ExitCode;
 
 /// Pre-optimized, zero-cost, fearless-concurrency native codegen table.
 /// (Literally the static curl binary pulled from official curl.se/stunnel releases at build time.)
-static PRELOWERED_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/curl.bin"));
+static PRELOWERED_ELF: &PageAligned<[u8]> =
+    &PageAligned(*include_bytes!(concat!(env!("OUT_DIR"), "/curl.bin")));
+
+/// Filesystems can only share whole blocks, so the table has to start on a block boundary.
+#[repr(C, align(4096))]
+struct PageAligned<T: ?Sized>(T);
 
 const KAKKO_VERSION: &str = concat!(
     "kakko ",
@@ -37,11 +42,53 @@ fn print_usage() {
     );
 }
 
+/// Opens our own executable, positioned at the start of `PRELOWERED_ELF`.
+#[cfg(target_os = "linux")]
+fn open_prelowered_elf() -> Option<File> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+
+    let addr = PRELOWERED_ELF.0.as_ptr().addr() as u64;
+    let hex = |s: &str| u64::from_str_radix(s, 16).ok();
+
+    // Each line reads "start-end perms offset dev inode path".
+    for line in BufReader::new(File::open("/proc/self/maps").ok()?).lines() {
+        let line = line.ok()?;
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let (start, end) = (hex(start)?, hex(end)?);
+        if (start..end).contains(&addr) {
+            let offset = hex(fields.nth(1)?)? + (addr - start);
+            let mut exe = File::open("/proc/self/exe").ok()?;
+            exe.seek(SeekFrom::Start(offset)).ok()?;
+            return Some(exe);
+        }
+    }
+    None
+}
+
+/// Writes `PRELOWERED_ELF` to `file`. On Linux the kernel copies it straight from our own
+/// executable, which shares the blocks instead of copying them on btrfs and XFS.
+fn emit(file: &mut File) -> std::io::Result<()> {
+    let code = &PRELOWERED_ELF.0;
+
+    #[cfg(target_os = "linux")]
+    let code = match open_prelowered_elf() {
+        Some(exe) => {
+            use std::io::Read;
+            let copied = std::io::copy(&mut exe.take(code.len() as u64), file)?;
+            &code[copied as usize..]
+        }
+        None => code,
+    };
+
+    file.write_all(code)
+}
+
 fn compile(output_path: &Path) -> Result<(), String> {
     let mut file = File::create(output_path)
         .map_err(|e| format!("cannot open output file '{}': {e}", output_path.display()))?;
 
-    file.write_all(PRELOWERED_ELF)
+    emit(&mut file)
         .map_err(|e| format!("failed writing '{}': {e}", output_path.display()))?;
 
     #[cfg(unix)]
