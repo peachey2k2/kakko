@@ -1,0 +1,12 @@
+[package]
+name = "kakko"
+version = "0.1.0"
+edition = "2024"
+description = "The world's fastest, memory-safe, blazingly fast C compiler written in Rust"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
